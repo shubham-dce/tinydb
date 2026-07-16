@@ -47,6 +47,30 @@ API Documentation
     :exclude-members: __weakref__
     :member-order: bysource
 
+``tinydb.index``
+----------------
+
+.. autoclass:: tinydb.index.Index
+    :members:
+    :member-order: bysource
+
+.. autoclass:: tinydb.index.HashIndex
+    :members:
+    :member-order: bysource
+
+.. autoclass:: tinydb.index.TextIndex
+    :members:
+    :member-order: bysource
+
+.. autofunction:: tinydb.index.tokenize
+
+``tinydb.index_manager``
+------------------------
+
+.. autoclass:: tinydb.index_manager.IndexManager
+    :members:
+    :member-order: bysource
+
 ``tinydb.operations``
 ---------------------
 
