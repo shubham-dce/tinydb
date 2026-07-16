@@ -15,6 +15,7 @@ from typing import (
 from .queries import QueryLike
 from .storages import Storage
 from .utils import LRUCache
+from .index_manager import IndexManager
 
 __all__ = ('Document', 'Table')
 
@@ -108,6 +109,9 @@ class Table:
             = self.query_cache_class(capacity=cache_size)
 
         self._next_id = None
+
+        self._index_manager = IndexManager()
+
         if persist_empty:
             self._update_table(lambda table: table.clear())
 
@@ -133,6 +137,28 @@ class Table:
         Get the table storage instance.
         """
         return self._storage
+    
+    def create_index(
+            self, field: str, kind: str = 'hash', rebuild: bool = False
+    ) -> None:
+        """
+        Create a secondary index over ``field`` to speed up queries on it.
+
+        The index is built from the documents currently in the table and then
+        kept up to date automatically on insert, update and remove.
+
+        :param field: the document field to index
+        :param kind: the index type: ``'hash'`` for equality queries (the
+                     default) or ``'text'`` for :meth:`~tinydb.queries.Query.search_text`
+        :param rebuild: if ``True``, rebuild the index when one already exists
+                        on ``(field, kind)``
+        """
+        self._index_manager.create_index(
+            field,
+            kind,
+            ((doc.doc_id, doc) for doc in self),
+            rebuild=rebuild,
+        )
 
     def insert(self, document: Mapping) -> int:
         """
@@ -172,6 +198,8 @@ class Table:
         # See below for details on ``Table._update``
         self._update_table(updater)
 
+        self._index_manager.on_insert(doc_id, dict(document))
+
         return doc_id
 
     def insert_multiple(self, documents: Iterable[Mapping]) -> list[int]:
@@ -182,6 +210,8 @@ class Table:
         :returns: a list containing the inserted documents' IDs
         """
         doc_ids = []
+
+        inserted_docs: list[tuple[int, dict]] = []
 
         def updater(table: dict):
             for document in documents:
@@ -204,6 +234,7 @@ class Table:
                     doc_id = document.doc_id
                     doc_ids.append(doc_id)
                     table[doc_id] = dict(document)
+                    inserted_docs.append((doc_id, table[doc_id]))
                     continue
 
                 # Generate new document ID for this document
@@ -212,9 +243,13 @@ class Table:
                 doc_id = self._get_next_id()
                 doc_ids.append(doc_id)
                 table[doc_id] = dict(document)
+                inserted_docs.append((doc_id, table[doc_id]))
 
         # See below for details on ``Table._update``
         self._update_table(updater)
+
+        for doc_id, doc in inserted_docs:
+            self._index_manager.on_insert(doc_id, doc)
 
         return doc_ids
 
@@ -231,6 +266,40 @@ class Table:
         # conversion.
 
         return list(iter(self))
+    
+    def _indexed_candidates(self, cond: QueryLike) -> Optional[set]:
+        """
+        Return doc_ids an index can supply for ``cond``, or ``None``.
+
+        Inspects the query's ``_hash`` to see whether it is a single-field
+        ``==`` or ``search_text`` query backed by a matching index. When it is,
+        the index provides a candidate set that still has to be verified against
+        ``cond``; ``None`` means fall back to a full table scan.
+        """
+        hashval = getattr(cond, '_hash', None)
+        if not hashval:
+            return None
+
+        op = hashval[0]
+
+        if op == "==" and len(hashval) == 3:
+            path, value = hashval[1], hashval[2]
+            if isinstance(path, tuple) and len(path) == 1 and isinstance(path[0], str):
+                index = self._index_manager.get_index(path[0], 'hash')
+                if index is not None:
+                    return index.lookup(value)
+
+        elif op == 'search_text' and len(hashval) == 3:
+            path, term = hashval[1], hashval[2]
+            if (
+                isinstance(path, tuple) and len(path) == 1
+                and isinstance(path[0], str)
+            ):
+                index = self._index_manager.get_index(path[0], 'text')
+                if index is not None:
+                    return index.lookup(term)
+
+        return None
 
     def search(self, cond: QueryLike) -> list[Document]:
         """
@@ -246,14 +315,28 @@ class Table:
         if cached_results is not None:
             return cached_results[:]
 
-        # Perform the search by applying the query to all documents.
-        # Then, only if the document matches the query, convert it
-        # to the document class and document ID class.
-        docs = [
-            self.document_class(doc, self.document_id_class(doc_id))
-            for doc_id, doc in self._read_table().items()
-            if cond(doc)
-        ]
+        candidate_ids = self._indexed_candidates(cond)
+
+        if candidate_ids is not None:
+            table_data = self._read_table()
+            docs = []
+            for doc_id in candidate_ids:
+                raw_doc = table_data.get(str(doc_id))
+                if raw_doc is not None and cond(raw_doc):
+                    docs.append(
+                        self.document_class(
+                            raw_doc, self.document_id_class(doc_id)
+                        )
+                    )
+        else:
+            # Perform the search by applying the query to all documents.
+            # Then, only if the document matches the query, convert it
+            # to the document class and document ID class.
+            docs = [
+                self.document_class(doc, self.document_id_class(doc_id))
+                for doc_id, doc in self._read_table().items()
+                if cond(doc)
+            ]
 
         # Only cache cacheable queries.
         #
@@ -361,6 +444,26 @@ class Table:
             ]
 
         elif cond is not None:
+            
+            # Same index-routing idea as search() -- try candidates from
+            # an index first, still verifying `cond` against each one.
+            candidate_ids = self._indexed_candidates(cond)
+
+            if candidate_ids is not None:
+                # sorted() for deterministic results across runs -- a
+                # plain set has no stable iteration order, but doc_ids
+                # are assigned incrementally, so this closely mirrors
+                # the "first inserted match wins" behaviour of the
+                # original full-scan loop below.
+                for doc_id in sorted(candidate_ids):
+                    raw_doc = table.get(str(doc_id))
+                    if raw_doc is not None and cond(raw_doc):
+                        return self.document_class(
+                            raw_doc, self.document_id_class(doc_id)
+                        )
+
+                return None
+
             # Find a document specified by a query
             # The trailing underscore in doc_id_ is needed so MyPy
             # doesn't think that `doc_id_` (which is a string) needs
@@ -442,6 +545,8 @@ class Table:
             requested_ids = list(doc_ids)
             updated_ids: list[int] = []
 
+            index_updates: list[tuple[int, dict, dict]] = []
+
             def updater(table: dict):
                 # Filter to IDs that exist *before* performing any updates,
                 # so the operation is atomic: either every existing target is
@@ -450,10 +555,16 @@ class Table:
                     doc_id for doc_id in requested_ids if doc_id in table
                 )
                 for doc_id in updated_ids:
+                    old_doc = dict(table[doc_id])
                     perform_update(table, doc_id)
+                    index_updates.append((doc_id, old_doc, dict(table[doc_id])))
 
             # Perform the update operation (see _update_table for details)
             self._update_table(updater)
+
+            # Write succeeded -- now sync the index.
+            for doc_id, old_doc, new_doc in index_updates:
+                self._index_manager.on_update(doc_id, old_doc, new_doc)
 
             return updated_ids
 
@@ -462,6 +573,7 @@ class Table:
 
             # Collect affected doc_ids
             updated_ids = []
+            index_updates = []
 
             def updater(table: dict):
                 _cond = cast(QueryLike, cond)
@@ -477,12 +589,18 @@ class Table:
                     if _cond(table[doc_id]):
                         # Add ID to list of updated documents
                         updated_ids.append(doc_id)
-
+                        old_doc = dict(table[doc_id])
                         # Perform the update (see above)
                         perform_update(table, doc_id)
+                        index_updates.append(
+                            (doc_id, old_doc, dict(table[doc_id]))
+                        )
 
             # Perform the update operation (see _update_table for details)
             self._update_table(updater)
+            
+            for doc_id, old_doc, new_doc in index_updates:
+                self._index_manager.on_update(doc_id, old_doc, new_doc)
 
             return updated_ids
 
@@ -490,6 +608,7 @@ class Table:
             # Update all documents unconditionally
 
             updated_ids = []
+            index_updates = []
 
             def updater(table: dict):
                 # Process all documents
@@ -498,10 +617,17 @@ class Table:
                     updated_ids.append(doc_id)
 
                     # Perform the update (see above)
+                    old_doc = dict(table[doc_id])
                     perform_update(table, doc_id)
+                    index_updates.append(
+                        (doc_id, old_doc, dict(table[doc_id]))
+                    )
 
             # Perform the update operation (see _update_table for details)
             self._update_table(updater)
+
+            for doc_id, old_doc, new_doc in index_updates:
+                self._index_manager.on_update(doc_id, old_doc, new_doc)
 
             return updated_ids
 
@@ -532,6 +658,7 @@ class Table:
 
         # Collect affected doc_ids
         updated_ids = []
+        index_updates = []
 
         def updater(table: dict):
             # We need to convert the keys iterator to a list because
@@ -550,10 +677,17 @@ class Table:
                         updated_ids.append(doc_id)
 
                         # Perform the update (see above)
+                        old_doc = dict(table[doc_id])
                         perform_update(fields, table, doc_id)
+                        index_updates.append(
+                            (doc_id, old_doc, dict(table[doc_id]))
+                        )
 
         # Perform the update operation (see _update_table for details)
         self._update_table(updater)
+
+        for doc_id, old_doc, new_doc in index_updates:
+            self._index_manager.on_update(doc_id, old_doc, new_doc)
 
         return updated_ids
 
@@ -625,6 +759,8 @@ class Table:
             requested_ids = list(doc_ids)
             removed_ids: list[int] = []
 
+            removed_docs: list[tuple[int, dict]] = []
+
             def updater(table: dict):
                 # Filter to IDs that exist *before* performing any removals,
                 # so the operation is atomic: either every existing target is
@@ -633,16 +769,20 @@ class Table:
                     doc_id for doc_id in requested_ids if doc_id in table
                 )
                 for doc_id in removed_ids:
+                    removed_docs.append((doc_id, dict(table[doc_id])))
                     del table[doc_id]
 
             # Perform the remove operation
             self._update_table(updater)
 
+            for doc_id, doc in removed_docs:
+                self._index_manager.on_remove(doc_id, doc)
+
             return removed_ids
 
         if cond is not None:
             removed_ids = []
-
+            removed_docs = []
             # This updater function will be called with the table data
             # as its first argument. See ``Table._update`` for details on this
             # operation
@@ -662,11 +802,16 @@ class Table:
                         # Add document ID to list of removed document IDs
                         removed_ids.append(doc_id)
 
+                        removed_docs.append((doc_id, dict(table[doc_id])))
+
                         # Remove document from the table
                         table.pop(doc_id)
 
             # Perform the remove operation
             self._update_table(updater)
+
+            for doc_id, doc in removed_docs:
+                self._index_manager.on_remove(doc_id, doc)
 
             return removed_ids
 
@@ -682,6 +827,8 @@ class Table:
 
         # Reset document ID counter
         self._next_id = None
+
+        self._index_manager.clear_all()
 
     def count(self, cond: QueryLike) -> int:
         """
@@ -829,3 +976,7 @@ class Table:
 
         # Clear the query cache, as the table contents have changed
         self.clear_cache()
+
+
+    
+        

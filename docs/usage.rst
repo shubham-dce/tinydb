@@ -245,6 +245,9 @@ Let's review the query operations we've learned:
 +-------------------------------------+---------------------------------------------------------------------+
 | ``Query().field.one_of(list)``      | Match if the field is contained in the list                         |
 +-------------------------------------+---------------------------------------------------------------------+
+| ``Query().field.search_text(term)`` | Match if the string field contains the word ``term``                |
+|                                     | (case-insensitive, word-based)                                      |
++-------------------------------------+---------------------------------------------------------------------+
 | **Logical operations on queries**                                                                         |
 +-------------------------------------+---------------------------------------------------------------------+
 | ``~ (query)``                       | Match documents that don't match the query (logical NOT)            |
@@ -504,6 +507,42 @@ Let's sum up the way TinyDB supports working with IDs:
 +-------------------------------------+------------------------------------------------------------+
 | ``db.remove(doc_ids=[...])``        | Remove all documents with the given IDs                    |
 +-------------------------------------+------------------------------------------------------------+
+
+
+Indexing
+--------
+
+By default a query scans every document in the table. For tables that are
+queried repeatedly on the same field, you can create an *index* to look up
+matching documents directly:
+
+>>> db.create_index('name')
+>>> db.search(User.name == 'John')  # now served from the index
+
+An index is built from the documents currently in the table and is then kept
+in sync automatically as you insert, update and remove data, so you don't have
+to rebuild it by hand.
+
+Two kinds of index are available:
+
+* ``'hash'`` (the default) speeds up equality queries such as
+  ``User.name == 'John'``.
+* ``'text'`` builds a full-text index used by
+  :meth:`~tinydb.queries.Query.search_text`, which matches a single word
+  against a string field (case-insensitive, word-based):
+
+  >>> db.create_index('bio', kind='text')
+  >>> db.search(User.bio.search_text('python'))
+
+Indexes are an in-memory optimization: they are not persisted to storage and
+are rebuilt when the table is loaded again. Queries return the same results
+whether or not an index exists — an index only makes them faster.
+
+.. note::
+    An index accelerates a query only when it targets exactly the indexed
+    field with a matching operation (``==`` for ``'hash'``,
+    ``search_text`` for ``'text'``). Other queries transparently fall back to
+    a full table scan.
 
 
 Tables

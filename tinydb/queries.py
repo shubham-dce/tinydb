@@ -472,6 +472,40 @@ class Query(QueryInstance):
             ('one_of', self._path, freeze(items))
         )
 
+    def search_text(self, term: str) -> QueryInstance:
+        """
+        Match documents whose (string) field contains the word ``term``.
+
+        Matching is case-insensitive and word-based: the field is tokenized and
+        the query succeeds if ``term`` is one of its words. If a ``'text'``
+        index exists on the field it is used to speed up the search.
+
+        >>> Query().bio.search_text('python')
+
+        :param term: a single search word
+        :raises ValueError: if ``term`` is empty or contains more than one word
+        """
+        from .index import tokenize
+
+        term_tokens = tokenize(term)
+        if len(term_tokens) != 1:
+            raise ValueError(
+                f'search_text() expects a single search term, got '
+                f'{term!r} which tokenizes to multiple words: {term_tokens}'
+            )
+
+        normalized_term = next(iter(term_tokens))
+
+        def test(value):
+            if not isinstance(value, str):
+                return False
+
+            return normalized_term in tokenize(value)
+
+        return self._generate_test(
+            test, ('search_text', self._path, normalized_term)
+        )
+
     def fragment(self, document: Mapping) -> QueryInstance:
         def test(value):
             for key in document:
