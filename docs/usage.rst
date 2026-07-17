@@ -661,6 +661,62 @@ of these ways:
     # Using the close function
     db.close()
 
+.. _aggregation:
+
+Aggregation Pipelines
+----------------------
+
+For queries that go beyond filtering a single table - joining, grouping,
+reshaping - TinyDB offers an opt-in, MongoDB-style aggregation pipeline
+via ``tinydb.aggregation.Aggregator``. A pipeline is a list of stages;
+each stage's output becomes the next stage's input:
+
+>>> from tinydb.aggregation import Aggregator
+>>> result = Aggregator(db).aggregate('users', [
+...     {'$lookup': {
+...         'from': 'orders', 'localField': 'id',
+...         'foreignField': 'user_id', 'as': 'orders',
+...     }},
+...     {'$unwind': '$orders'},
+...     {'$group': {'_id': '$name', 'order_count': {'$count': {}}}},
+...     {'$sort': {'_id': 1}},
+... ])
+
+The supported stages are:
+
+- ``$lookup``: a left outer join against another table, matching
+  ``localField`` on the current documents against ``foreignField`` on
+  the foreign table, storing the matches in the ``as`` field.
+- ``$unwind``: flattens an array field into one document per element.
+- ``$match``: keeps documents matching a query (anything accepted by
+  ``db.search(...)``, e.g. built with ``where(...)``).
+- ``$project``: includes, excludes, or renames fields.
+- ``$group``: buckets documents by an ``_id`` expression and computes
+  accumulators (``$sum``, ``$avg``, ``$min``, ``$max``, ``$push``,
+  ``$addToSet``, ``$count``) over each bucket.
+- ``$sort``, ``$limit``, ``$skip``: order, cap, and page through results.
+
+A malformed or unsupported stage raises ``tinydb.aggregation.AggregationError``.
+
+Schema Validation
+------------------
+
+Since TinyDB is schemaless, ``tinydb.schema.validate_schema`` offers
+opt-in validation for whenever you want to enforce one, e.g. after
+reading data from an untrusted source:
+
+>>> from tinydb.schema import validate_schema, Optional_
+>>> validate_schema(
+...     db.table('users').all(),
+...     {'id': int, 'name': str, 'nickname': Optional_(str)},
+... )
+
+``Optional_(type)`` marks a field as allowed to be missing or ``None``;
+every other field is required. By default, fields not listed in the
+schema are ignored - pass ``allow_extra_fields=False`` to reject them.
+Every violation across all documents is collected and raised together
+as a single ``tinydb.schema.SchemaValidationError``.
+
 .. _mypy_type_checking:
 
 MyPy Type Checking

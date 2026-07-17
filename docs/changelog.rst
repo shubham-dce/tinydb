@@ -22,6 +22,12 @@ see `semver.org <http://semver.org/>`_
 unreleased
 ^^^^^^^^^^
 
+- Feature: Add an opt-in MongoDB-style aggregation pipeline via
+  ``tinydb.aggregation.Aggregator``, supporting ``$lookup``, ``$group``,
+  ``$unwind``, ``$match``, ``$project``, ``$sort``, ``$limit`` and
+  ``$skip`` stages (see :ref:`aggregation`).
+- Feature: Add opt-in document schema validation via
+  ``tinydb.schema.validate_schema`` (see :ref:`aggregation`).
 - Fix: Make ``Table.update(doc_ids=...)`` and ``Table.remove(doc_ids=...)``
   behave consistently with ``Table.get(doc_id=...)`` when given document
   IDs that don't exist: missing IDs are now silently skipped and the

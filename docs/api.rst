@@ -56,6 +56,24 @@ API Documentation
     :exclude-members: __weakref__
     :member-order: bysource
 
+``tinydb.aggregation``
+----------------------
+
+.. automodule:: tinydb.aggregation
+    :members:
+    :special-members:
+    :exclude-members: __weakref__
+    :member-order: bysource
+
+``tinydb.schema``
+------------------
+
+.. automodule:: tinydb.schema
+    :members:
+    :special-members:
+    :exclude-members: __weakref__
+    :member-order: bysource
+
 ``tinydb.storage``
 ------------------
 
