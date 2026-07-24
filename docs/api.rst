@@ -119,6 +119,16 @@ API Documentation
 
             Optional: Close open file handles, etc.
 
+``tinydb.journaling``
+---------------------
+
+.. automodule:: tinydb.journaling
+    :members:
+        JournalingMiddleware, JournalWriter, read_journal_entries,
+        recover_journal, replay, replay_state, log, format_log_entry,
+        backup, restore, restore_backup, compact
+    :member-order: bysource
+
 ``tinydb.utils``
 ----------------
 
