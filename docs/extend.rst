@@ -154,6 +154,24 @@ To wrap storage with this new middleware, we use it like this:
 Here ``SomeStorageClass`` should be replaced with the storage you want to use.
 If you leave it empty, the default storage will be used (which is the ``JSONStorage``).
 
+Besides :class:`~tinydb.middlewares.CachingMiddleware`, TinyDB ships with
+:class:`~tinydb.journaling.JournalingMiddleware`, which wraps any storage and
+records every ``insert``/``update``/``remove`` in an append-only,
+crash-safe journal:
+
+.. code-block:: python
+
+    from tinydb import TinyDB
+    from tinydb.storages import JSONStorage
+    from tinydb.journaling import JournalingMiddleware
+
+    db = TinyDB('db.json',
+                storage=JournalingMiddleware(JSONStorage, 'db.journal'))
+
+The recorded journal can then be replayed to reconstruct state, inspected,
+backed up incrementally and compacted. See the :ref:`api_docs` for the full
+set of helper functions.
+
 Use hooks and overrides
 -----------------------
 
