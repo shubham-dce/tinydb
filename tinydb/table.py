@@ -4,6 +4,7 @@ data in TinyDB.
 """
 
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from typing import (
     NoReturn,
     Optional,
@@ -12,11 +13,26 @@ from typing import (
     overload
 )
 
+from .locking import DatabaseLock
 from .queries import QueryLike
 from .storages import Storage
 from .utils import LRUCache
 
 __all__ = ('Document', 'Table')
+
+
+def _invalidate_storage_cache(storage: Storage) -> None:
+    """Drop any read cache the storage holds. No-op if it has none."""
+    invalidate = getattr(storage, '_invalidate_cache', None)
+    if invalidate is not None:
+        invalidate()
+
+
+def _flush_storage(storage: Storage) -> None:
+    """Flush buffered writes down to disk. No-op if it has none."""
+    flush = getattr(storage, 'flush', None)
+    if flush is not None:
+        flush()
 
 
 class Document(dict):
@@ -107,6 +123,10 @@ class Table:
         self._query_cache: LRUCache[QueryLike, list[Document]] \
             = self.query_cache_class(capacity=cache_size)
 
+        # None when locking wasn't enabled on the storage -> every write
+        # below takes the exact same code path as before, unchanged.
+        self._lock: Optional[DatabaseLock] = getattr(storage, 'lock', None)
+
         self._next_id = None
         if persist_empty:
             self._update_table(lambda table: table.clear())
@@ -146,31 +166,21 @@ class Table:
         if not isinstance(document, Mapping):
             raise ValueError('Document is not a Mapping')
 
-        # First, we get the document ID for the new document
-        if isinstance(document, self.document_class):
-            # For a `Document` object we use the specified ID
-            doc_id = document.doc_id
+        with self._write_transaction():
+            # First, we get the document ID for the new document
+            if isinstance(document, self.document_class):
+                doc_id = document.doc_id
+                self._next_id = None
+            else:
+                doc_id = self._get_next_id()
 
-            # We also reset the stored next ID so the next insert won't
-            # re-use document IDs by accident when storing an old value
-            self._next_id = None
-        else:
-            # In all other cases we use the next free ID
-            doc_id = self._get_next_id()
+            def updater(table: dict):
+                if doc_id in table:
+                    raise ValueError(f'Document with ID {str(doc_id)} '
+                                     f'already exists')
+                table[doc_id] = dict(document)
 
-        # Now, we update the table and add the document
-        def updater(table: dict):
-            if doc_id in table:
-                raise ValueError(f'Document with ID {str(doc_id)} '
-                                 f'already exists')
-
-            # By calling ``dict(document)`` we convert the data we got to a
-            # ``dict`` instance even if it was a different class that
-            # implemented the ``Mapping`` interface
-            table[doc_id] = dict(document)
-
-        # See below for details on ``Table._update``
-        self._update_table(updater)
+            self._update_table(updater)
 
         return doc_id
 
@@ -589,15 +599,13 @@ class Table:
         # Perform the update operation. ``update`` returns an empty list
         # when no existing document matches the doc_id / query, in which
         # case we fall through to insert below.
-        updated_docs = self.update(document, cond, doc_ids)
+        with self._write_transaction():
+            updated_docs = self.update(document, cond, doc_ids)
 
-        # If documents have been updated: return their IDs
-        if updated_docs:
-            return updated_docs
+            if updated_docs:
+                return updated_docs
 
-        # There are no documents that match the specified query -> insert the
-        # data as a new document
-        return [self.insert(document)]
+            return [self.insert(document)]
 
     def remove(
         self,
@@ -778,6 +786,35 @@ class Table:
 
         return table
 
+    @contextmanager
+    def _write_transaction(self) -> Iterator[None]:
+        """
+        Wrap a write operation in the concurrency lock.
+
+        If locking is off, this does nothing extra
+        If locking is on:
+        - acquires the reentrant lock (thread + cross-process)
+        - on first entry (outermost), clears the cached next-ID and the
+          storage's read cache, so we always work off fresh, current data
+        - on final exit (outermost), flushes any buffered writes so the
+          change is visible to other processes as soon as we unlock
+        """
+        lock = self._lock
+        if lock is None:
+            yield
+            return
+
+        with lock as outermost:
+            if outermost:
+                self._next_id = None
+                _invalidate_storage_cache(self._storage)
+
+            try:
+                yield
+            finally:
+                if outermost:
+                    _flush_storage(self._storage)
+
     def _update_table(self, updater: Callable[[dict[int, Mapping]], None]):
         """
         Perform a table update operation.
@@ -792,40 +829,29 @@ class Table:
         document class, as the table data will *not* be returned to the user.
         """
 
-        tables = self._storage.read()
+        with self._write_transaction():
+            tables = self._storage.read()
 
-        if tables is None:
-            # The database is empty
-            tables = {}
+            if tables is None:
+                tables = {}
 
-        try:
-            raw_table = tables[self.name]
-        except KeyError:
-            # The table does not exist yet, so it is empty
-            raw_table = {}
+            try:
+                raw_table = tables[self.name]
+            except KeyError:
+                raw_table = {}
 
-        # Convert the document IDs to the document ID class.
-        # This is required as the rest of TinyDB expects the document IDs
-        # to be an instance of ``self.document_id_class`` but the storage
-        # might convert dict keys to strings.
-        table = {
-            self.document_id_class(doc_id): doc
-            for doc_id, doc in raw_table.items()
-        }
+            table = {
+                self.document_id_class(doc_id): doc
+                for doc_id, doc in raw_table.items()
+            }
 
-        # Perform the table update operation
-        updater(table)
+            updater(table)
 
-        # Convert the document IDs back to strings.
-        # This is required as some storages (most notably the JSON file format)
-        # don't support IDs other than strings.
-        tables[self.name] = {
-            str(doc_id): doc
-            for doc_id, doc in table.items()
-        }
+            tables[self.name] = {
+                str(doc_id): doc
+                for doc_id, doc in table.items()
+            }
 
-        # Write the newly updated data back to the storage
-        self._storage.write(tables)
+            self._storage.write(tables)
 
-        # Clear the query cache, as the table contents have changed
-        self.clear_cache()
+            self.clear_cache()

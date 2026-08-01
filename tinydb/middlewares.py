@@ -119,6 +119,14 @@ class CachingMiddleware(Middleware):
             self.storage.write(self.cache)
             self._cache_modified_count = 0
 
+    def _invalidate_cache(self):
+        """
+        Drop the in-memory cache so the next read hits the underlying
+        storage again.
+        """
+        self.cache = None
+        self._cache_modified_count = 0
+
     def close(self):
         # Flush potentially unwritten data
         self.flush()
