@@ -661,6 +661,67 @@ of these ways:
     # Using the close function
     db.close()
 
+.. _concurrency:
+
+Concurrency
+-----------
+
+By default TinyDB is **not** safe to use from multiple threads or multiple
+processes at the same time. Every write reads the whole table, modifies it
+in memory, and writes it back — with no coordination, two concurrent writers
+can silently overwrite each other's changes, or leave the file corrupted.
+
+For workloads that need it, pass ``locking=True`` when creating the database:
+
+>>> db = TinyDB('/path/to/db.json', locking=True)
+
+or combined with a middleware:
+
+>>> db = TinyDB('/path/to/db.json',
+...             storage=CachingMiddleware(JSONStorage), locking=True)
+
+Locking is fully opt-in. Leaving it off (the default) is exactly the
+original behaviour, with zero overhead — no lock object is created and no
+``.lock`` file is written.
+
+What locking guarantees
+........................
+
+With ``locking=True``:
+
+- **Serialized writes.** ``insert``, ``insert_multiple``, ``update``,
+  ``update_multiple``, ``remove``, and ``upsert`` are serialized so each
+  operation's full read-modify-write cycle finishes before another begins —
+  across threads in one process *and* across separate processes on the same
+  machine.
+- **Atomic upsert.** The check-then-update-or-insert inside ``upsert`` runs
+  as one atomic step, so two concurrent upserts targeting the same key can
+  never both insert a new row.
+- **Atomic writes.** The database file is replaced atomically (write to a
+  temp file, flush, then an atomic rename). A process killed mid-write can
+  never leave a half-written file behind.
+- **No deadlocks on crash.** The cross-process lock is an advisory file
+  lock built on the standard library (``fcntl`` on POSIX, ``msvcrt`` on
+  Windows). It's tied to an open file descriptor, so the OS releases it
+  automatically if the holding process dies — including via ``SIGKILL``.
+- **Works through** ``CachingMiddleware``. Entering a locked write discards
+  the in-memory cache (so it reads the current on-disk state) and flushes
+  buffered writes before releasing the lock.
+- **No external dependency** — everything is stdlib.
+
+Scope and caveats
+..................
+
+- Coordinates processes **on the same machine** only — not safe over a
+  network filesystem (NFS, SMB), where advisory file locks are unreliable.
+- Covers **write** operations. A plain ``JSONStorage`` read always sees a
+  complete file thanks to atomic writes; with ``CachingMiddleware``, a
+  long-lived reader keeps serving its cache until its own next write.
+- Every writer sharing a database file must open it with ``locking=True`` —
+  a writer that opts out bypasses the lock entirely.
+- ``drop_table`` and ``drop_tables`` are not covered by the lock (see the
+  changelog / design notes for why).
+
 .. _mypy_type_checking:
 
 MyPy Type Checking

@@ -22,6 +22,15 @@ see `semver.org <http://semver.org/>`_
 unreleased
 ^^^^^^^^^^
 
+- Add: Opt-in concurrency support via ``locking=True``. When enabled, the
+  ``insert``/``update``/``remove``/``upsert`` operations are serialized both
+  across threads in one process and across separate processes on the same
+  machine (advisory file lock via ``fcntl``/``msvcrt``, no external
+  dependency), writes become atomic (temp file + atomic rename), and a
+  crashed or killed lock holder never leaves the lock stuck. Works through
+  ``CachingMiddleware``. Fully off by default — no behaviour change for
+  existing single-threaded use. See :ref:`concurrency`.
+
 - Fix: Make ``Table.update(doc_ids=...)`` and ``Table.remove(doc_ids=...)``
   behave consistently with ``Table.get(doc_id=...)`` when given document
   IDs that don't exist: missing IDs are now silently skipped and the
